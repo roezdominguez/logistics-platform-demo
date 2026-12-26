@@ -1,0 +1,128 @@
+# LogiFlow — plataforma logística de demostración
+#
+#   navegador ──► nginx ──┬──► web (Tomcat, BFF)  ──► nginx /api ──┐
+#                         └──► api ×N (.NET, JWT + workers) ◄──────┘
+#                                  │            │
+#                                  │            └──► internal-api (.NET, sincronización)
+#                                  ▼
+#                        SQL Server (negocio)  +  PostgreSQL (conversaciones IA)
+#
+# Redes: la web solo está en "edge", así que no puede llegar a ninguna base de datos.
+
+name: logiflow
+
+services:
+  sqlserver:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_PID: Developer
+      MSSQL_SA_PASSWORD: ${SQL_SA_PASSWORD:?definir SQL_SA_PASSWORD en .env}
+    volumes:
+      - sqlserver-data:/var/opt/mssql
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P \"$$MSSQL_SA_PASSWORD\" -Q 'SELECT 1' -b -o /dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 20s
+    networks: [data]
+
+  # Contenedor de un solo uso: crea la base, el login de mínimo privilegio, los procedimientos y los datos demo.
+  sqlserver-init:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    depends_on:
+      sqlserver:
+        condition: service_healthy
+    environment:
+      MSSQL_SA_PASSWORD: ${SQL_SA_PASSWORD}
+      APP_DB_PASSWORD: ${SQL_APP_PASSWORD:?definir SQL_APP_PASSWORD en .env}
+    volumes:
+      - ./db/sqlserver:/scripts:ro
+    entrypoint: ["/bin/bash", "/scripts/init.sh"]
+    restart: "no"
+    networks: [data]
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: logiflow_ai
+      POSTGRES_USER: logiflow
+      POSTGRES_PASSWORD: ${PG_PASSWORD:?definir PG_PASSWORD en .env}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./db/postgres:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U logiflow -d logiflow_ai"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    networks: [data]
+
+  # API interna: sincroniza con el proveedor de transporte. Una sola instancia (es el planificador).
+  internal-api:
+    build:
+      context: .
+      dockerfile: src/InternalApi/Dockerfile
+    environment:
+      ConnectionStrings__SqlServer: "Server=sqlserver,1433;Database=LogiFlow;User Id=logiflow_app;Password=${SQL_APP_PASSWORD};Encrypt=True;TrustServerCertificate=True"
+      Internal__ApiKey: ${INTERNAL_API_KEY:?definir INTERNAL_API_KEY en .env}
+      Sync__IntervalSeconds: ${SYNC_INTERVAL_SECONDS:-60}
+    depends_on:
+      sqlserver-init:
+        condition: service_completed_successfully
+    networks: [backend, data]
+
+  # API externa: sin estado y escalable. Cada réplica también corre workers que se reparten la cola por claims.
+  api:
+    build:
+      context: .
+      dockerfile: src/ExternalApi/Dockerfile
+    deploy:
+      replicas: 3
+    environment:
+      ConnectionStrings__SqlServer: "Server=sqlserver,1433;Database=LogiFlow;User Id=logiflow_app;Password=${SQL_APP_PASSWORD};Encrypt=True;TrustServerCertificate=True"
+      ConnectionStrings__Postgres: "Host=postgres;Database=logiflow_ai;Username=logiflow;Password=${PG_PASSWORD}"
+      Jwt__SigningKey: ${JWT_SIGNING_KEY:?definir JWT_SIGNING_KEY en .env}
+      InternalApi__BaseUrl: http://internal-api:8080
+      InternalApi__ApiKey: ${INTERNAL_API_KEY}
+      OpenAI__ApiKey: ${OPENAI_API_KEY:-}
+      OpenAI__Model: ${OPENAI_MODEL:-gpt-4o-mini}
+      Worker__Concurrency: ${WORKER_CONCURRENCY:-2}
+      Worker__FailureRate: ${WORKER_FAILURE_RATE:-0.1}
+    depends_on:
+      sqlserver-init:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      internal-api:
+        condition: service_started
+    networks: [backend, data]
+
+  # Aplicación web en Tomcat. Patrón BFF: el JWT vive en la sesión del servidor y nunca llega al navegador.
+  web:
+    build:
+      context: ./web
+    environment:
+      API_BASE_URL: http://nginx/api
+    networks: [edge]
+
+  nginx:
+    image: nginx:1.28-alpine
+    ports:
+      - "${HTTP_PORT:-8080}:80"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      - api
+      - web
+    networks: [edge, backend]
+
+networks:
+  edge:
+  backend:
+  data:
+
+volumes:
+  sqlserver-data:
+  postgres-data:

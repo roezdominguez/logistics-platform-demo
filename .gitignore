@@ -1,0 +1,18 @@
+# Secretos locales
+.env
+
+# .NET
+bin/
+obj/
+.vs/
+*.user
+TestResults/
+
+# Java
+target/
+
+# IDE / SO
+.idea/
+.vscode/
+Thumbs.db
+.DS_Store
