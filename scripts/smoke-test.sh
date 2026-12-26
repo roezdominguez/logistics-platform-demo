@@ -13,14 +13,18 @@ for i in $(seq 1 100); do
   [ "$i" = 100 ] && fail "la API no quedó saludable"
   sleep 3
 done
-sleep 5   # margen para que todas las réplicas terminen de arrancar
 pass "API saludable"
 
 # 1. Balanceo: varias solicitudes deben repartirse entre réplicas distintas.
-instances=$(for _ in $(seq 1 15); do
-  curl -fsS -D - -o /dev/null "$BASE/api/health" | tr -d '\r' | awk -F': ' 'tolower($1)=="x-instance"{print $2}'
-done | sort -u | wc -l)
-[ "$instances" -ge 2 ] || fail "todas las solicitudes fueron a la misma réplica"
+#    Se reintenta durante 60 s porque las réplicas terminan de arrancar en momentos distintos.
+for i in $(seq 1 20); do
+  instances=$(for _ in $(seq 1 15); do
+    curl -fsS -D - -o /dev/null "$BASE/api/health" | tr -d '\r' | awk -F': ' 'tolower($1)=="x-instance"{print $2}'
+  done | sort -u | wc -l)
+  [ "$instances" -ge 3 ] && break
+  [ "$i" = 20 ] && { [ "$instances" -ge 2 ] || fail "todas las solicitudes fueron a la misma réplica"; }
+  sleep 3
+done
 pass "Nginx repartió las solicitudes entre $instances réplicas"
 
 # 2. Autenticación
